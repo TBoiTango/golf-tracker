@@ -21,6 +21,7 @@ export default function FoursomePage({ params }: Props) {
   const [savingTeamScore, setSavingTeamScore] = useState<string | null>(null)
   const [coinFlips, setCoinFlips] = useState<Record<string, 'H' | 'T'>>({}) // key: `${hole}-${playerId}`
   const [savingFlip, setSavingFlip] = useState<string | null>(null)
+  const [htDoubles, setHtDoubles] = useState<Record<number, number>>({}) // hole -> # of all-same doublings
 
   async function load() {
     const [{ data: fs }, { data: rawPlayers }] = await Promise.all([
@@ -34,12 +35,17 @@ export default function FoursomePage({ params }: Props) {
     setRound(r)
 
     const playerIds = rawPlayers.map((p: any) => p.id)
-    const [{ data: rawScores }, { data: ctpData }, { data: tsData }, { data: flipData }] = await Promise.all([
+    const [{ data: rawScores }, { data: ctpData }, { data: tsData }, { data: flipData }, { data: dblData }] = await Promise.all([
       supabase.from('scores').select('*').in('player_id', playerIds),
       supabase.from('ctp_results').select('*').eq('foursome_id', id),
       supabase.from('team_scores').select('*').eq('foursome_id', id),
       supabase.from('coin_flips').select('*').eq('foursome_id', id),
+      supabase.from('ht_doubles').select('*').eq('foursome_id', id),
     ])
+
+    const dblMap: Record<number, number> = {}
+    ;(dblData ?? []).forEach((d: any) => { dblMap[d.hole_number] = d.doubles })
+    setHtDoubles(dblMap)
 
     const tsMap: Record<string, number> = {}
     ;(tsData ?? []).forEach((ts: any) => { tsMap[`${ts.team_number}-${ts.hole_number}`] = ts.gross_score })
@@ -71,6 +77,7 @@ export default function FoursomePage({ params }: Props) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'ctp_results' }, load)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'team_scores' }, load)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'coin_flips' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'ht_doubles' }, load)
       .subscribe()
     return () => { supabase.removeChannel(channel) }
   }, [id])
@@ -126,6 +133,27 @@ export default function FoursomePage({ params }: Props) {
     const key = `${hole}-${playerId}`
     await supabase.from('coin_flips').delete().eq('foursome_id', id).eq('hole_number', hole).eq('player_id', playerId)
     setCoinFlips(prev => { const n = { ...prev }; delete n[key]; return n })
+  }
+
+  // All four flipped the same side: double this hole, then clear flips so the group re-flips for teams.
+  async function doubleAndReflip(hole: number, playerIds: string[]) {
+    const next = (htDoubles[hole] ?? 0) + 1
+    await supabase.from('ht_doubles').upsert(
+      { foursome_id: id, hole_number: hole, doubles: next },
+      { onConflict: 'foursome_id,hole_number' }
+    )
+    await supabase.from('coin_flips').delete().eq('foursome_id', id).eq('hole_number', hole)
+    setHtDoubles(prev => ({ ...prev, [hole]: next }))
+    setCoinFlips(prev => {
+      const n = { ...prev }
+      playerIds.forEach(pid => delete n[`${hole}-${pid}`])
+      return n
+    })
+  }
+
+  async function resetDoubles(hole: number) {
+    await supabase.from('ht_doubles').delete().eq('foursome_id', id).eq('hole_number', hole)
+    setHtDoubles(prev => { const n = { ...prev }; delete n[hole]; return n })
   }
 
   if (loading) return <p className="text-center text-gray-400 mt-12">Loading...</p>
@@ -231,10 +259,11 @@ export default function FoursomePage({ params }: Props) {
   const remainingCarryover = lastPlayedRow?.tied ? lastPlayedRow.pot : 0
 
   // Heads & Tails calculation
-  // Each hole: coin flips form teams, lowest net wins, payouts are zero-sum, ties carry (stake +1 unit each tie).
+  // Each hole: coin flips form teams, lowest net wins, payouts are zero-sum.
+  // Ties carry (stake +1 unit each). All four same side → hole doubles and the group re-flips.
   type HTRow = {
-    hole: number; par: number; status: 'pending' | 'tied' | 'done'
-    format: string; stakeUnits: number; summary: string
+    hole: number; par: number; status: 'pending' | 'reflip' | 'tied' | 'done'
+    format: string; stakeUnits: number; doubles: number; holeStake: number; summary: string
     payouts: Record<string, number> // playerId -> $ this hole
     detail: { player: any; side: 'H' | 'T'; net: number }[]
   }
@@ -246,21 +275,31 @@ export default function FoursomePage({ params }: Props) {
     for (let i = 0; i < 18; i++) {
       const hole = i + 1
       const par = holePars[i] ?? 4
+      const doubles = htDoubles[hole] ?? 0
+      const stakeUnits = carryUnits + 1
+      const holeStake = stakes * stakeUnits * Math.pow(2, doubles) // carryover units × doubling
       const allScored = players.length === 4 && players.every(p => p.scores[hole] !== undefined)
       const allFlipped = players.length === 4 && players.every(p => coinFlips[`${hole}-${p.id}`])
-      if (!allScored || !allFlipped) {
-        htRows.push({ hole, par, status: 'pending', format: '', stakeUnits: carryUnits + 1, summary: '', payouts: {}, detail: [] })
-        continue
-      }
+
       const detail = players.map(p => {
         const strokes = strokesPerHole(p.handicap_index, holeHandicaps)[hole] ?? 0
-        const net = (p.scores[hole] as number) - strokes
-        return { player: p, side: coinFlips[`${hole}-${p.id}`] as 'H' | 'T', net }
+        const scored = p.scores[hole] !== undefined
+        return { player: p, side: coinFlips[`${hole}-${p.id}`] as 'H' | 'T', net: scored ? (p.scores[hole] as number) - strokes : NaN }
       })
       const heads = detail.filter(d => d.side === 'H')
       const tails = detail.filter(d => d.side === 'T')
-      const stakeUnits = carryUnits + 1
-      const stake = stakes * stakeUnits
+
+      // All four same side → double and re-flip (resolved once they re-enter mixed flips).
+      if (allFlipped && (heads.length === 4 || tails.length === 4)) {
+        htRows.push({ hole, par, status: 'reflip', format: 'all same', stakeUnits, doubles, holeStake, summary: `All ${heads.length === 4 ? 'Heads' : 'Tails'}! Double & flip again`, payouts: {}, detail })
+        continue
+      }
+      if (!allScored || !allFlipped) {
+        htRows.push({ hole, par, status: 'pending', format: '', stakeUnits, doubles, holeStake, summary: '', payouts: {}, detail: [] })
+        continue
+      }
+
+      const stake = holeStake
       const payouts: Record<string, number> = {}
       let status: 'tied' | 'done' = 'done'
       let format = '', summary = ''
@@ -277,7 +316,7 @@ export default function FoursomePage({ params }: Props) {
           losers.forEach(d => payouts[d.player.id] = -stake)
           summary = `${hBest < tBest ? 'Heads' : 'Tails'} win ${Math.min(hBest, tBest)}–${Math.max(hBest, tBest)}`
         }
-      } else if (heads.length === 1 || tails.length === 1) {
+      } else {
         format = '3v1'
         const solo = heads.length === 1 ? heads[0] : tails[0]
         const trio = heads.length === 1 ? tails : heads
@@ -292,26 +331,15 @@ export default function FoursomePage({ params }: Props) {
           trio.forEach(d => payouts[d.player.id] = stake)
           summary = `Trio wins ${trioBest} vs ${solo.net}−½`
         }
-      } else {
-        // All four flipped the same side → individual competition, and the hole DOUBLES.
-        format = '4-way ×2'
-        const dblStake = stake * 2
-        const best = bestNet(detail)
-        const winners = detail.filter(d => d.net === best)
-        if (winners.length === 1) {
-          payouts[winners[0].player.id] = dblStake * 3
-          detail.filter(d => d.net !== best).forEach(d => payouts[d.player.id] = -dblStake)
-          summary = `${winners[0].player.name.split(' ')[0]} wins outright (${best}) — doubled`
-        } else { status = 'tied'; summary = `${winners.length}-way tie at ${best} — carries over` }
       }
 
       if (status === 'tied') carryUnits = stakeUnits
       else { carryUnits = 0; Object.entries(payouts).forEach(([pid, amt]) => { htTotals[pid] += amt }) }
-      htRows.push({ hole, par, status, format, stakeUnits, summary, payouts, detail })
+      htRows.push({ hole, par, status, format, stakeUnits, doubles, holeStake, summary, payouts, detail })
     }
   }
   const htLiveCarry = (() => {
-    const lastPlayed = [...htRows].reverse().find(r => r.status !== 'pending')
+    const lastPlayed = [...htRows].reverse().find(r => r.status === 'tied' || r.status === 'done')
     return lastPlayed?.status === 'tied' ? lastPlayed.stakeUnits : 0
   })()
 
@@ -603,9 +631,12 @@ export default function FoursomePage({ params }: Props) {
               const row = htRows[hole - 1]
               const par = holePars[hole - 1] ?? 4
               return (
-                <div key={hole} className={`px-3 py-2 border-b border-gray-800 last:border-0 ${row?.status === 'done' ? 'bg-gray-950' : row?.status === 'tied' ? 'bg-orange-950' : ''}`}>
+                <div key={hole} className={`px-3 py-2 border-b border-gray-800 last:border-0 ${row?.status === 'done' ? 'bg-gray-950' : row?.status === 'tied' ? 'bg-orange-950' : row?.status === 'reflip' ? 'bg-purple-950' : ''}`}>
                   <div className="flex items-center gap-2">
-                    <span className="text-gray-400 text-sm font-bold w-7">{hole}<span className="block text-[10px] text-gray-600 font-normal">p{par}</span></span>
+                    <span className="text-gray-400 text-sm font-bold w-7">
+                      {hole}<span className="block text-[10px] text-gray-600 font-normal">p{par}</span>
+                      {row && row.doubles > 0 && <span className="block text-[10px] text-purple-400 font-bold">×{Math.pow(2, row.doubles)}</span>}
+                    </span>
                     <div className="grid grid-cols-4 gap-1.5 flex-1">
                       {players.map(p => {
                         const key = `${hole}-${p.id}`
@@ -628,9 +659,23 @@ export default function FoursomePage({ params }: Props) {
                       })}
                     </div>
                   </div>
-                  {row && row.status !== 'pending' && (
+                  {row && row.status === 'reflip' && (
+                    <div className="flex items-center justify-between gap-2 mt-2 pl-9">
+                      <p className="text-xs text-purple-300 font-semibold">{row.summary}</p>
+                      <div className="flex items-center gap-2">
+                        {row.doubles > 0 && (
+                          <button onClick={() => resetDoubles(hole)} className="text-xs text-gray-500 underline">reset</button>
+                        )}
+                        <button
+                          onClick={() => doubleAndReflip(hole, players.map(p => p.id))}
+                          className="bg-purple-700 text-white text-xs font-bold rounded-lg px-3 py-1.5"
+                        >Double &amp; re-flip</button>
+                      </div>
+                    </div>
+                  )}
+                  {row && (row.status === 'done' || row.status === 'tied') && (
                     <p className={`text-xs mt-1.5 pl-9 ${row.status === 'tied' ? 'text-orange-400' : 'text-gray-400'}`}>
-                      <span className="text-gray-600">{row.format} · ${stakes * row.stakeUnits}/pt — </span>{row.summary}
+                      <span className="text-gray-600">{row.format} · ${row.holeStake}/pt{row.doubles > 0 ? ` (×${Math.pow(2, row.doubles)})` : ''} — </span>{row.summary}
                     </p>
                   )}
                 </div>
