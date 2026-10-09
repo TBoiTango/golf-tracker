@@ -28,6 +28,7 @@ function GroupSettings({ foursome, roundStakes, onSave }: {
             <option value="scramble">Scramble</option>
             <option value="skins_gross">Skins (Gross)</option>
             <option value="skins_net">Skins (Net)</option>
+            <option value="heads_tails">Heads & Tails</option>
             <option value="stroke">Stroke Play</option>
             <option value="none">No game</option>
           </select>
@@ -308,6 +309,7 @@ export default function SetupPage() {
                   <option value="scramble">Scramble</option>
                   <option value="skins_gross">Skins (Gross)</option>
                   <option value="skins_net">Skins (Net)</option>
+                  <option value="heads_tails">Heads & Tails</option>
                   <option value="stroke">Stroke Play</option>
                 </select>
               </div>

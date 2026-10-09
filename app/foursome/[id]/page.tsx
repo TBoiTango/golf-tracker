@@ -19,6 +19,8 @@ export default function FoursomePage({ params }: Props) {
   const [strokeOverrides, setStrokeOverrides] = useState<Record<string, number>>({})
   const [teamScores, setTeamScores] = useState<Record<string, number>>({}) // key: `${team}-${hole}`
   const [savingTeamScore, setSavingTeamScore] = useState<string | null>(null)
+  const [coinFlips, setCoinFlips] = useState<Record<string, 'H' | 'T'>>({}) // key: `${hole}-${playerId}`
+  const [savingFlip, setSavingFlip] = useState<string | null>(null)
 
   async function load() {
     const [{ data: fs }, { data: rawPlayers }] = await Promise.all([
@@ -32,15 +34,20 @@ export default function FoursomePage({ params }: Props) {
     setRound(r)
 
     const playerIds = rawPlayers.map((p: any) => p.id)
-    const [{ data: rawScores }, { data: ctpData }, { data: tsData }] = await Promise.all([
+    const [{ data: rawScores }, { data: ctpData }, { data: tsData }, { data: flipData }] = await Promise.all([
       supabase.from('scores').select('*').in('player_id', playerIds),
       supabase.from('ctp_results').select('*').eq('foursome_id', id),
       supabase.from('team_scores').select('*').eq('foursome_id', id),
+      supabase.from('coin_flips').select('*').eq('foursome_id', id),
     ])
 
     const tsMap: Record<string, number> = {}
     ;(tsData ?? []).forEach((ts: any) => { tsMap[`${ts.team_number}-${ts.hole_number}`] = ts.gross_score })
     setTeamScores(tsMap)
+
+    const flipMap: Record<string, 'H' | 'T'> = {}
+    ;(flipData ?? []).forEach((f: any) => { flipMap[`${f.hole_number}-${f.player_id}`] = f.side })
+    setCoinFlips(flipMap)
     const scores = (rawScores ?? []) as any[]
 
     const ctpMap: Record<number, number> = {}
@@ -63,6 +70,7 @@ export default function FoursomePage({ params }: Props) {
       .on('postgres_changes', { event: '*', schema: 'public', table: 'scores' }, load)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'ctp_results' }, load)
       .on('postgres_changes', { event: '*', schema: 'public', table: 'team_scores' }, load)
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'coin_flips' }, load)
       .subscribe()
     return () => { supabase.removeChannel(channel) }
   }, [id])
@@ -100,6 +108,26 @@ export default function FoursomePage({ params }: Props) {
     setSavingTeamScore(null)
   }
 
+  // Cycle a player's coin on a hole: unset → H → T → H → T …
+  async function cycleCoinFlip(hole: number, playerId: string) {
+    const key = `${hole}-${playerId}`
+    setSavingFlip(key)
+    const current = coinFlips[key]
+    const next: 'H' | 'T' = current === 'H' ? 'T' : 'H'
+    await supabase.from('coin_flips').upsert(
+      { foursome_id: id, hole_number: hole, player_id: playerId, side: next },
+      { onConflict: 'foursome_id,hole_number,player_id' }
+    )
+    setCoinFlips(prev => ({ ...prev, [key]: next }))
+    setSavingFlip(null)
+  }
+
+  async function clearCoinFlip(hole: number, playerId: string) {
+    const key = `${hole}-${playerId}`
+    await supabase.from('coin_flips').delete().eq('foursome_id', id).eq('hole_number', hole).eq('player_id', playerId)
+    setCoinFlips(prev => { const n = { ...prev }; delete n[key]; return n })
+  }
+
   if (loading) return <p className="text-center text-gray-400 mt-12">Loading...</p>
   if (!foursome) return <p className="text-center text-gray-400 mt-12">Group not found.</p>
 
@@ -108,6 +136,8 @@ export default function FoursomePage({ params }: Props) {
   const gameType      = foursome.game_type    ?? round?.game_type ?? 'vegas'
   const isSkins       = gameType === 'skins_gross' || gameType === 'skins_net'
   const skinsUseNet   = gameType === 'skins_net'
+  const isHeadsTails  = gameType === 'heads_tails'
+  const isIndividual  = isSkins || isHeadsTails
   const stakes        = foursome.stakes       ?? round?.stakes    ?? 1
   const ctpStakes     = foursome.ctp_stakes   ?? 1
   const useHandicaps  = foursome.use_handicaps !== false
@@ -200,6 +230,91 @@ export default function FoursomePage({ params }: Props) {
   const lastPlayedRow = [...skinsRows].reverse().find(r => r.scores.length > 0)
   const remainingCarryover = lastPlayedRow?.tied ? lastPlayedRow.pot : 0
 
+  // Heads & Tails calculation
+  // Each hole: coin flips form teams, lowest net wins, payouts are zero-sum, ties carry (stake +1 unit each tie).
+  type HTRow = {
+    hole: number; par: number; status: 'pending' | 'tied' | 'done'
+    format: string; stakeUnits: number; summary: string
+    payouts: Record<string, number> // playerId -> $ this hole
+    detail: { player: any; side: 'H' | 'T'; net: number }[]
+  }
+  const htRows: HTRow[] = []
+  const htTotals: Record<string, number> = {}
+  if (isHeadsTails) {
+    players.forEach(p => { htTotals[p.id] = 0 })
+    let carryUnits = 0 // extra units carried from ties
+    for (let i = 0; i < 18; i++) {
+      const hole = i + 1
+      const par = holePars[i] ?? 4
+      const allScored = players.length === 4 && players.every(p => p.scores[hole] !== undefined)
+      const allFlipped = players.length === 4 && players.every(p => coinFlips[`${hole}-${p.id}`])
+      if (!allScored || !allFlipped) {
+        htRows.push({ hole, par, status: 'pending', format: '', stakeUnits: carryUnits + 1, summary: '', payouts: {}, detail: [] })
+        continue
+      }
+      const detail = players.map(p => {
+        const strokes = strokesPerHole(p.handicap_index, holeHandicaps)[hole] ?? 0
+        const net = (p.scores[hole] as number) - strokes
+        return { player: p, side: coinFlips[`${hole}-${p.id}`] as 'H' | 'T', net }
+      })
+      const heads = detail.filter(d => d.side === 'H')
+      const tails = detail.filter(d => d.side === 'T')
+      const stakeUnits = carryUnits + 1
+      const stake = stakes * stakeUnits
+      const payouts: Record<string, number> = {}
+      let status: 'tied' | 'done' = 'done'
+      let format = '', summary = ''
+      const bestNet = (arr: typeof detail) => Math.min(...arr.map(d => d.net))
+
+      if (heads.length === 2 && tails.length === 2) {
+        format = '2v2'
+        const hBest = bestNet(heads), tBest = bestNet(tails)
+        if (hBest === tBest) { status = 'tied'; summary = `Tied ${hBest}–${tBest} — carries over` }
+        else {
+          const winners = hBest < tBest ? heads : tails
+          const losers = hBest < tBest ? tails : heads
+          winners.forEach(d => payouts[d.player.id] = stake)
+          losers.forEach(d => payouts[d.player.id] = -stake)
+          summary = `${hBest < tBest ? 'Heads' : 'Tails'} win ${Math.min(hBest, tBest)}–${Math.max(hBest, tBest)}`
+        }
+      } else if (heads.length === 1 || tails.length === 1) {
+        format = '3v1'
+        const solo = heads.length === 1 ? heads[0] : tails[0]
+        const trio = heads.length === 1 ? tails : heads
+        const trioBest = bestNet(trio)
+        const soloAdj = solo.net - 0.5 // half-stroke advantage; guarantees no tie
+        if (soloAdj < trioBest) {
+          payouts[solo.player.id] = stake * 3
+          trio.forEach(d => payouts[d.player.id] = -stake)
+          summary = `${solo.player.name.split(' ')[0]} solo wins (${solo.net}−½ vs ${trioBest})`
+        } else {
+          payouts[solo.player.id] = -stake * 3
+          trio.forEach(d => payouts[d.player.id] = stake)
+          summary = `Trio wins ${trioBest} vs ${solo.net}−½`
+        }
+      } else {
+        // All four flipped the same side → individual competition, and the hole DOUBLES.
+        format = '4-way ×2'
+        const dblStake = stake * 2
+        const best = bestNet(detail)
+        const winners = detail.filter(d => d.net === best)
+        if (winners.length === 1) {
+          payouts[winners[0].player.id] = dblStake * 3
+          detail.filter(d => d.net !== best).forEach(d => payouts[d.player.id] = -dblStake)
+          summary = `${winners[0].player.name.split(' ')[0]} wins outright (${best}) — doubled`
+        } else { status = 'tied'; summary = `${winners.length}-way tie at ${best} — carries over` }
+      }
+
+      if (status === 'tied') carryUnits = stakeUnits
+      else { carryUnits = 0; Object.entries(payouts).forEach(([pid, amt]) => { htTotals[pid] += amt }) }
+      htRows.push({ hole, par, status, format, stakeUnits, summary, payouts, detail })
+    }
+  }
+  const htLiveCarry = (() => {
+    const lastPlayed = [...htRows].reverse().find(r => r.status !== 'pending')
+    return lastPlayed?.status === 'tied' ? lastPlayed.stakeUnits : 0
+  })()
+
   // CTP calculation
   const par3Holes = holePars.map((p, i) => p === 3 ? i + 1 : null).filter(Boolean) as number[]
   const t1CtpWins = par3Holes.filter(h => ctpResults[h] === 1).length
@@ -224,7 +339,7 @@ export default function FoursomePage({ params }: Props) {
         <Link href="/" className="text-gray-400 text-sm">← Leaderboard</Link>
         <h2 className="text-xl font-bold">Group {foursome.group_number}</h2>
         <span className="text-xs text-gray-500 ml-auto">
-          {gameType === 'vegas' ? '🎰 Vegas' : gameType === 'scramble' ? '🤝 Scramble' : gameType === 'skins_gross' ? '🏆 Skins (Gross)' : gameType === 'skins_net' ? '🏆 Skins (Net)' : gameType === 'stroke' ? '🏌️ Stroke' : '⛳ No game'}
+          {gameType === 'vegas' ? '🎰 Vegas' : gameType === 'scramble' ? '🤝 Scramble' : gameType === 'skins_gross' ? '🏆 Skins (Gross)' : gameType === 'skins_net' ? '🏆 Skins (Net)' : gameType === 'heads_tails' ? '🪙 Heads & Tails' : gameType === 'stroke' ? '🏌️ Stroke' : '⛳ No game'}
           {' · '}{useHandicaps ? 'Handicap' : 'Straight up'}
         </span>
       </div>
@@ -236,20 +351,21 @@ export default function FoursomePage({ params }: Props) {
         </div>
       )}
 
-      {/* Player cards — skins (individual game) */}
-      {isSkins && (
+      {/* Player cards — individual games (skins, heads & tails) */}
+      {isIndividual && (
         <div className="grid grid-cols-2 gap-3">
           {players.map(p => {
             const holesPlayed = Object.keys(p.scores).length
-            const skinStrokeHoles = skinsUseNet
+            const usesNet = skinsUseNet || isHeadsTails
+            const netStrokeHoles = usesNet
               ? Array.from({ length: 18 }, (_, i) => i + 1).filter(h => (strokesPerHole(p.handicap_index, holeHandicaps)[h] ?? 0) > 0)
               : []
             return (
               <div key={p.id} className="rounded-xl p-4 bg-gray-900 space-y-1">
                 <p className="font-semibold text-sm">{p.name}</p>
                 <p className="text-xs text-gray-400">{holesPlayed > 0 ? `Thru ${holesPlayed}` : 'Not started'}</p>
-                {skinsUseNet && skinStrokeHoles.length > 0 && (
-                  <p className="text-xs text-yellow-500">Strokes: {skinStrokeHoles.join(', ')}</p>
+                {usesNet && netStrokeHoles.length > 0 && (
+                  <p className="text-xs text-yellow-500">Strokes: {netStrokeHoles.join(', ')}</p>
                 )}
                 <Link href={`/score/${p.id}`} className="text-xs text-green-400 underline">Enter scores</Link>
               </div>
@@ -259,7 +375,7 @@ export default function FoursomePage({ params }: Props) {
       )}
 
       {/* Team cards */}
-      {!isSkins && (
+      {!isIndividual && (
       <div className="grid grid-cols-2 gap-3">
         {[team1, team2].map((team, ti) => {
           const teamNum = ti + 1
@@ -448,6 +564,83 @@ export default function FoursomePage({ params }: Props) {
         </div>
       )}
 
+      {/* Heads & Tails */}
+      {isHeadsTails && (
+        <div className="space-y-4">
+          {players.length !== 4 && (
+            <div className="bg-yellow-900 text-yellow-300 rounded-xl px-4 py-3 text-sm">
+              ⚠️ Heads & Tails needs exactly 4 players in the group ({players.length} now).
+            </div>
+          )}
+
+          {/* Running money per player */}
+          <div className="grid grid-cols-4 gap-2">
+            {players.map(p => {
+              const bal = htTotals[p.id] ?? 0
+              return (
+                <div key={p.id} className={`rounded-xl p-3 text-center ${bal > 0 ? 'bg-green-900' : bal < 0 ? 'bg-red-950' : 'bg-gray-900'}`}>
+                  <p className="text-xs text-gray-400 truncate">{p.name.split(' ')[0]}</p>
+                  <p className={`text-lg font-bold ${bal > 0 ? 'text-green-300' : bal < 0 ? 'text-red-300' : 'text-gray-300'}`}>
+                    {bal > 0 ? '+' : ''}{bal < 0 ? '−' : ''}${Math.abs(bal)}
+                  </p>
+                </div>
+              )
+            })}
+          </div>
+
+          {htLiveCarry > 0 && (
+            <div className="bg-orange-900 rounded-xl px-4 py-3 text-center">
+              <p className="text-orange-300 font-bold text-sm">🔥 Carrying over — next decided hole is worth ${stakes * (htLiveCarry + 1)}/player</p>
+            </div>
+          )}
+
+          {/* Hole-by-hole: flip entry + result */}
+          <div className="bg-gray-900 rounded-xl overflow-hidden">
+            <div className="grid grid-cols-[2.2rem_1fr] gap-2 px-3 py-2 text-xs text-gray-500 uppercase border-b border-gray-800">
+              <span>H</span><span>Tap each player to set Heads / Tails</span>
+            </div>
+            {Array.from({ length: 18 }, (_, i) => i + 1).map(hole => {
+              const row = htRows[hole - 1]
+              const par = holePars[hole - 1] ?? 4
+              return (
+                <div key={hole} className={`px-3 py-2 border-b border-gray-800 last:border-0 ${row?.status === 'done' ? 'bg-gray-950' : row?.status === 'tied' ? 'bg-orange-950' : ''}`}>
+                  <div className="flex items-center gap-2">
+                    <span className="text-gray-400 text-sm font-bold w-7">{hole}<span className="block text-[10px] text-gray-600 font-normal">p{par}</span></span>
+                    <div className="grid grid-cols-4 gap-1.5 flex-1">
+                      {players.map(p => {
+                        const key = `${hole}-${p.id}`
+                        const side = coinFlips[key]
+                        const net = p.scores[hole] !== undefined ? (p.scores[hole] as number) - (strokesPerHole(p.handicap_index, holeHandicaps)[hole] ?? 0) : null
+                        return (
+                          <button
+                            key={p.id}
+                            onClick={() => cycleCoinFlip(hole, p.id)}
+                            onDoubleClick={() => clearCoinFlip(hole, p.id)}
+                            disabled={savingFlip === key}
+                            className={`rounded-lg py-1.5 text-center transition ${
+                              side === 'H' ? 'bg-blue-700 text-white' : side === 'T' ? 'bg-amber-700 text-white' : 'bg-gray-800 text-gray-500'
+                            }`}
+                          >
+                            <span className="block text-[10px] truncate px-0.5">{p.name.split(' ')[0]}</span>
+                            <span className="block text-sm font-bold">{side ?? '·'}{net !== null ? <span className="text-[10px] font-normal opacity-80"> {net}</span> : ''}</span>
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                  {row && row.status !== 'pending' && (
+                    <p className={`text-xs mt-1.5 pl-9 ${row.status === 'tied' ? 'text-orange-400' : 'text-gray-400'}`}>
+                      <span className="text-gray-600">{row.format} · ${stakes * row.stakeUnits}/pt — </span>{row.summary}
+                    </p>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          <p className="text-xs text-gray-600 text-center">Tap a tile to flip H ↔ T · double-tap to clear · net score shows after it&apos;s entered</p>
+        </div>
+      )}
+
       {/* Stroke summary + adjustment — Vegas only */}
       {gameType === 'vegas' && useHandicaps && players.length > 0 && (
         <div className="bg-gray-900 rounded-xl p-4 space-y-3">
@@ -556,7 +749,7 @@ export default function FoursomePage({ params }: Props) {
       )}
 
       {/* Closest to the Pin — team-based, not shown for individual skins */}
-      {par3Holes.length > 0 && !isSkins && (
+      {par3Holes.length > 0 && !isIndividual && (
         <div>
           <div className="flex items-center justify-between mb-3">
             <h3 className="font-bold text-lg">Closest to the Pin</h3>
@@ -606,7 +799,28 @@ export default function FoursomePage({ params }: Props) {
       )}
 
       {/* Payout Summary */}
-      {isSkins ? (
+      {isHeadsTails ? (
+        <div>
+          <h3 className="font-bold text-lg mb-3">Payout Summary</h3>
+          <div className="bg-gray-900 rounded-xl overflow-hidden">
+            {[...players].sort((a, b) => (htTotals[b.id] ?? 0) - (htTotals[a.id] ?? 0)).map(p => {
+              const bal = htTotals[p.id] ?? 0
+              return (
+                <div key={p.id} className="grid grid-cols-[1fr_5rem] px-4 py-3 border-b border-gray-800 last:border-0 text-sm">
+                  <span className="font-semibold">{p.name}</span>
+                  <span className={`text-right font-bold ${bal > 0 ? 'text-green-400' : bal < 0 ? 'text-red-400' : 'text-gray-500'}`}>
+                    {bal > 0 ? '+' : bal < 0 ? '−' : ''}${Math.abs(bal)}
+                  </span>
+                </div>
+              )
+            })}
+          </div>
+          {htLiveCarry > 0 && (
+            <p className="text-xs text-orange-400 text-center mt-2">Carrying over — next decided hole worth ${stakes * (htLiveCarry + 1)}/player</p>
+          )}
+          <p className="text-xs text-gray-600 text-center mt-1">Balances always sum to $0 — it&apos;s zero-sum every hole</p>
+        </div>
+      ) : isSkins ? (
         <div>
           <h3 className="font-bold text-lg mb-3">Payout Summary</h3>
           <div className="bg-gray-900 rounded-xl overflow-hidden">
