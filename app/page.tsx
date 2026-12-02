@@ -422,6 +422,11 @@ export default function LeaderboardPage() {
     )
   }
 
+  // Logged-in player context — scramble players enter scores as a team
+  const myPlayer = myPlayerId ? players.find(p => p.id === myPlayerId) : null
+  const myFoursome = myPlayer ? foursomes.find(f => f.id === myPlayer.foursome_id) : null
+  const myIsScramble = myFoursome ? (myFoursome.game_type ?? round.game_type) === 'scramble' : false
+
   return (
     <div className="space-y-6">
       <div className="flex items-center justify-between">
@@ -450,20 +455,22 @@ export default function LeaderboardPage() {
 
       <button
         onClick={() => {
-          if (myPlayerId && players.find(p => p.id === myPlayerId)) {
-            router.push(`/score/${myPlayerId}`)
+          if (myPlayer) {
+            router.push(myIsScramble && myFoursome ? `/foursome/${myFoursome.id}` : `/score/${myPlayerId}`)
           } else {
             setShowPicker(true)
           }
         }}
         className="w-full bg-green-700 rounded-xl py-4 font-bold text-lg"
       >
-        {myPlayerId && players.find(p => p.id === myPlayerId)
-          ? `Enter My Scores (${players.find(p => p.id === myPlayerId)?.name})`
+        {myPlayer
+          ? myIsScramble
+            ? `Enter Team Scores (${myPlayer.name})`
+            : `Enter My Scores (${myPlayer.name})`
           : 'Enter My Scores'}
       </button>
 
-      {myPlayerId && players.find(p => p.id === myPlayerId) && (
+      {myPlayer && (
         <button onClick={() => setShowPicker(true)} className="text-xs text-gray-500 underline w-full text-center -mt-3">
           Not you? Switch player
         </button>
@@ -489,51 +496,43 @@ export default function LeaderboardPage() {
         const scrambleFoursomeIds = new Set(
           foursomes.filter(f => (f.game_type ?? round.game_type) === 'scramble').map(f => f.id)
         )
-        const nonScrambleRows = [...rows].filter(r => !scrambleFoursomeIds.has(r.player.foursome_id))
-        const sortedRows = nonScrambleRows.sort((a, b) => {
-          if (a.holesPlayed === 0 && b.holesPlayed === 0) return 0
-          if (a.holesPlayed === 0) return 1
-          if (b.holesPlayed === 0) return -1
-          return showNet ? a.netVsPar - b.netVsPar : a.grossTotal - b.grossTotal
-        })
-
-        // Build scramble team rows
-        const scrambleTeamRows: any[] = []
-        foursomes.filter(f => scrambleFoursomeIds.has(f.id)).sort((a,b) => a.group_number - b.group_number).forEach(f => {
-          const holePars = round.hole_pars ?? DEFAULT_PARS
-          ;[1, 2].forEach(team => {
-            const ts = teamScores.filter(s => s.foursome_id === f.id && s.team_number === team)
-            const holesPlayed = ts.length
-            const gross = ts.reduce((sum, s) => sum + s.gross_score, 0)
-            const parPlayed = ts.reduce((sum, s) => sum + (holePars[s.hole_number - 1] ?? 4), 0)
-            const teamPlayers = players.filter(p => p.foursome_id === f.id && p.vegas_team === team)
-            scrambleTeamRows.push({ foursomeId: f.id, groupNum: f.group_number, team, holesPlayed, gross, vsPar: gross - parPlayed, teamPlayers })
+        const sortedRows = [...rows]
+          .filter(r => !scrambleFoursomeIds.has(r.player.foursome_id))
+          .sort((a, b) => {
+            if (a.holesPlayed === 0 && b.holesPlayed === 0) return 0
+            if (a.holesPlayed === 0) return 1
+            if (b.holesPlayed === 0) return -1
+            return showNet ? a.netVsPar - b.netVsPar : a.grossTotal - b.grossTotal
           })
-        })
-        scrambleTeamRows.sort((a, b) => {
-          if (a.holesPlayed === 0 && b.holesPlayed === 0) return 0
-          if (a.holesPlayed === 0) return 1
-          if (b.holesPlayed === 0) return -1
-          return a.gross - b.gross
-        })
 
-        const allDisplayRows = [
-          ...sortedRows.map(r => ({ type: 'player', data: r })),
-          ...scrambleTeamRows.map(r => ({ type: 'scramble', data: r })),
-        ]
+        // Build scramble matchups, one block per group (two teams head-to-head)
+        const holePars = round.hole_pars ?? DEFAULT_PARS
+        const scrambleGroups = foursomes
+          .filter(f => scrambleFoursomeIds.has(f.id))
+          .sort((a, b) => a.group_number - b.group_number)
+          .map(f => {
+            const teams = [1, 2].map(team => {
+              const ts = teamScores.filter(s => s.foursome_id === f.id && s.team_number === team)
+              const gross = ts.reduce((sum, s) => sum + s.gross_score, 0)
+              const parPlayed = ts.reduce((sum, s) => sum + (holePars[s.hole_number - 1] ?? 4), 0)
+              const teamPlayers = players.filter(p => p.foursome_id === f.id && p.vegas_team === team)
+              return { team, holesPlayed: ts.length, gross, vsPar: gross - parPlayed, teamPlayers }
+            })
+            return { foursome: f, teams }
+          })
 
         return (
-          <div className="bg-gray-900 rounded-xl overflow-hidden">
-            <div className="grid grid-cols-[2rem_1fr_3rem_3rem_3rem] gap-x-2 px-4 py-2 text-xs text-gray-500 uppercase tracking-wide border-b border-gray-800">
-              <span>#</span><span>Player</span>
-              <span className="text-right">Thru</span>
-              <span className="text-right">{showNet ? 'Net' : 'Gross'}</span>
-              <span className="text-right">+/-</span>
-            </div>
-            {allDisplayRows.map((item, i) => {
-              if (item.type === 'player') {
-                const row = item.data
-                return (
+          <div className="space-y-4">
+            {/* Individual players (non-scramble games) */}
+            {sortedRows.length > 0 && (
+              <div className="bg-gray-900 rounded-xl overflow-hidden">
+                <div className="grid grid-cols-[2rem_1fr_3rem_3rem_3rem] gap-x-2 px-4 py-2 text-xs text-gray-500 uppercase tracking-wide border-b border-gray-800">
+                  <span>#</span><span>Player</span>
+                  <span className="text-right">Thru</span>
+                  <span className="text-right">{showNet ? 'Net' : 'Gross'}</span>
+                  <span className="text-right">+/-</span>
+                </div>
+                {sortedRows.map((row, i) => (
                   <div
                     key={row.player.id}
                     className={`grid grid-cols-[2rem_1fr_3rem_3rem_3rem] gap-x-2 px-4 py-3 border-b border-gray-800 last:border-0 ${i === 0 && row.holesPlayed > 0 ? 'bg-yellow-950' : ''} ${row.player.id === myPlayerId ? 'ring-1 ring-inset ring-green-700' : ''}`}
@@ -551,35 +550,54 @@ export default function LeaderboardPage() {
                       {row.holesPlayed > 0 ? <VsParBadge diff={showNet ? row.netVsPar : row.grossVsPar} /> : '-'}
                     </span>
                   </div>
-                )
-              } else {
-                const row = item.data
-                return (
-                  <div
-                    key={`scramble-${row.foursomeId}-t${row.team}`}
-                    className="grid grid-cols-[2rem_1fr_3rem_3rem_3rem] gap-x-2 px-4 py-3 border-b border-gray-800 last:border-0"
-                  >
-                    <span className="text-gray-500 text-sm self-center">{row.holesPlayed > 0 ? i + 1 : '-'}</span>
-                    <div className="self-center">
-                      <p className="font-semibold text-sm">
-                        Grp {row.groupNum} · Team {row.team}
-                        <span className="ml-1 text-xs font-normal text-purple-400">scramble</span>
-                      </p>
-                      <p className="text-xs text-gray-500">
-                        {row.teamPlayers.map((p: any) => p.name).join(', ') || 'No players'}
-                      </p>
+                ))}
+              </div>
+            )}
+
+            {/* Scramble matchups */}
+            {scrambleGroups.length > 0 && (
+              <div className="space-y-3">
+                <p className="text-sm font-semibold text-gray-400">🤝 Scramble Teams</p>
+                {scrambleGroups.map(({ foursome: f, teams }) => {
+                  const bothPlayed = teams.every(t => t.holesPlayed > 0)
+                  const leader = bothPlayed && teams[0].gross !== teams[1].gross
+                    ? (teams[0].gross < teams[1].gross ? 1 : 2)
+                    : 0
+                  return (
+                    <div key={f.id} className="bg-gray-900 rounded-xl overflow-hidden">
+                      <div className="grid grid-cols-[1fr_3rem_3rem_3rem] gap-x-2 px-4 py-2 text-xs text-gray-500 uppercase tracking-wide border-b border-gray-800">
+                        <span>Group {f.group_number}</span>
+                        <span className="text-right">Thru</span>
+                        <span className="text-right">Gross</span>
+                        <span className="text-right">+/-</span>
+                      </div>
+                      {teams.map(t => (
+                        <div
+                          key={t.team}
+                          className={`grid grid-cols-[1fr_3rem_3rem_3rem] gap-x-2 px-4 py-3 border-b border-gray-800 last:border-0 ${leader === t.team ? 'bg-green-950' : ''}`}
+                        >
+                          <div className="self-center">
+                            <p className="font-semibold text-sm">Team {t.team} {leader === t.team ? '🏆' : ''}</p>
+                            <p className="text-xs text-gray-500">{t.teamPlayers.map((p: any) => p.name).join(' / ') || 'No players'}</p>
+                          </div>
+                          <span className="text-right text-sm self-center text-gray-400">
+                            {t.holesPlayed === 18 ? 'F' : t.holesPlayed === 0 ? '-' : t.holesPlayed}
+                          </span>
+                          <span className="text-right text-sm self-center font-semibold">{t.holesPlayed > 0 ? t.gross : '-'}</span>
+                          <span className="text-right self-center text-sm">
+                            {t.holesPlayed > 0 ? <VsParBadge diff={t.vsPar} /> : '-'}
+                          </span>
+                        </div>
+                      ))}
                     </div>
-                    <span className="text-right text-sm self-center text-gray-400">
-                      {row.holesPlayed === 18 ? 'F' : row.holesPlayed === 0 ? '-' : row.holesPlayed}
-                    </span>
-                    <span className="text-right text-sm self-center">{row.holesPlayed > 0 ? row.gross : '-'}</span>
-                    <span className="text-right self-center text-sm">
-                      {row.holesPlayed > 0 ? <VsParBadge diff={row.vsPar} /> : '-'}
-                    </span>
-                  </div>
-                )
-              }
-            })}
+                  )
+                })}
+              </div>
+            )}
+
+            {sortedRows.length === 0 && scrambleGroups.length === 0 && (
+              <p className="text-center text-gray-500 text-sm py-8">No scores yet.</p>
+            )}
           </div>
         )
       })()}

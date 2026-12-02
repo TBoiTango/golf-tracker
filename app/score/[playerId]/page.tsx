@@ -75,7 +75,35 @@ export default function ScoreEntryPage({ params }: Props) {
     if (next) setCurrentHole(next)
   }
 
-  if (!player) return <p className="text-center text-gray-400 mt-12">Loading...</p>
+  // Wait for group game type before deciding what to render (avoids a flash of
+  // the individual card for scramble players)
+  if (!player || (player.foursome_id && groupGameType === null))
+    return <p className="text-center text-gray-400 mt-12">Loading...</p>
+
+  // Scramble is a team game — one ball per team. Individual score entry here
+  // goes nowhere on the leaderboard, so steer the player to team scoring.
+  if (groupGameType === 'scramble') {
+    return (
+      <div className="space-y-6">
+        <Link href="/" className="text-gray-400 text-sm">← Leaderboard</Link>
+        <div className="bg-gray-900 rounded-2xl p-6 text-center space-y-4">
+          <p className="text-5xl">🤝</p>
+          <h2 className="text-xl font-bold">{player.name} — this is a Scramble</h2>
+          <p className="text-gray-400 text-sm">
+            Your team plays one ball, so scores are entered <span className="text-white font-semibold">as a team</span>, not per player.
+          </p>
+          {foursomeId && (
+            <Link
+              href={`/foursome/${foursomeId}`}
+              className="block w-full bg-green-700 rounded-xl py-4 font-bold text-lg"
+            >
+              Go to Team Scoring →
+            </Link>
+          )}
+        </div>
+      </div>
+    )
+  }
 
   const isVegas = groupGameType === 'vegas'
   const minHcp = isVegas && groupPlayers.length > 0
