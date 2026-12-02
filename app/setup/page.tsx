@@ -184,8 +184,19 @@ export default function SetupPage() {
   }
 
   async function resetScores() {
-    if (!round || !confirm('Clear all scores for this round?')) return
+    if (!round || !confirm('Clear all scores for this round? (players & groups are kept)')) return
+    const foursomeIds = foursomes.filter(f => f.round_id === round.id).map(f => f.id)
+    // Individual scores are keyed by round; team scores, CTP, and heads & tails
+    // data are keyed by foursome — clear every scoring table so nothing lingers.
     await supabase.from('scores').delete().eq('round_id', round.id)
+    if (foursomeIds.length) {
+      await Promise.all([
+        supabase.from('team_scores').delete().in('foursome_id', foursomeIds),
+        supabase.from('ctp_results').delete().in('foursome_id', foursomeIds),
+        supabase.from('coin_flips').delete().in('foursome_id', foursomeIds),
+        supabase.from('ht_doubles').delete().in('foursome_id', foursomeIds),
+      ])
+    }
     flash('Scores cleared!')
   }
 
