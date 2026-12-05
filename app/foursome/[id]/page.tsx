@@ -467,7 +467,7 @@ export default function FoursomePage({ params }: Props) {
                   const diff = total - pp
                   return (
                     <div key={team} className={`rounded-xl p-4 text-center ${scrambleWinner === team ? 'bg-green-900' : 'bg-gray-900'}`}>
-                      <p className="text-xs text-gray-400 uppercase mb-1">Team {team}</p>
+                      <p className={`text-xs uppercase mb-1 font-bold ${team === 1 ? 'text-green-400' : 'text-orange-400'}`}>Team {team}</p>
                       <p className="text-2xl font-bold">{total > 0 ? total : '—'}</p>
                       {holes > 0 && <p className={`text-sm font-semibold ${diff < 0 ? 'text-red-400' : diff === 0 ? 'text-gray-300' : 'text-blue-400'}`}>{diff === 0 ? 'E' : diff > 0 ? `+${diff}` : diff} · Thru {holes}</p>}
                     </div>
@@ -477,34 +477,38 @@ export default function FoursomePage({ params }: Props) {
             )}
 
             <div className="bg-gray-900 rounded-xl overflow-hidden">
-              <div className={`grid px-4 py-2 text-xs text-gray-500 uppercase border-b border-gray-800 ${is2v2 ? 'grid-cols-[2.5rem_1fr_1fr]' : 'grid-cols-[2.5rem_1fr]'}`}>
-                <span>Hole</span>
-                {is2v2 ? <><span className="text-center">Team 1</span><span className="text-center">Team 2</span></> : <span className="text-center">Score</span>}
-              </div>
               {Array.from({ length: 18 }, (_, i) => {
                 const hole = i + 1
                 const par = holePars[i] ?? 4
+                const scoreOptions = Array.from({ length: 7 }, (_, j) => par - 1 + j).filter(s => s > 0)
                 return (
-                  <div key={hole} className={`border-b border-gray-800 last:border-0 ${i === 8 ? 'border-b-2 border-green-900' : ''}`}>
-                    <div className={`grid px-4 py-1 items-center text-xs text-gray-500 ${is2v2 ? 'grid-cols-[2.5rem_1fr_1fr]' : 'grid-cols-[2.5rem_1fr]'}`}>
-                      <span className="font-bold text-gray-400">{hole}<span className="text-gray-600 ml-1">p{par}</span></span>
+                  <div key={hole} className={`px-4 py-2.5 border-b border-gray-800 last:border-0 ${i === 8 ? 'border-b-2 border-green-900' : ''}`}>
+                    <div className="flex items-baseline gap-2 mb-1.5">
+                      <span className="text-sm font-bold text-gray-300">Hole {hole}</span>
+                      <span className="text-xs text-gray-600">par {par}</span>
+                    </div>
+                    <div className="space-y-1.5">
                       {teams.map(t => {
                         const key = `${t}-${hole}`
                         const current = teamScores[key]
-                        const scoreOptions = Array.from({ length: 7 }, (_, j) => par - 1 + j).filter(s => s > 0)
                         return (
-                          <div key={t} className="flex gap-1 justify-center py-1.5">
-                            {scoreOptions.map(s => (
-                              <button
-                                key={s}
-                                onClick={() => saveTeamScore(t, hole, s)}
-                                disabled={savingTeamScore === key}
-                                className={`w-8 h-8 rounded-lg text-xs font-bold transition ${
-                                  current === s ? (s < par ? 'bg-red-600 text-white' : s === par ? 'bg-gray-500 text-white' : 'bg-blue-800 text-white')
-                                  : 'bg-gray-800 text-gray-400 hover:bg-gray-700'
-                                }`}
-                              >{s}</button>
-                            ))}
+                          <div key={t} className="flex items-center gap-2">
+                            {is2v2 && (
+                              <span className={`w-14 shrink-0 text-xs font-bold ${t === 1 ? 'text-green-400' : 'text-orange-400'}`}>Team {t}</span>
+                            )}
+                            <div className="flex gap-1 flex-1">
+                              {scoreOptions.map(s => (
+                                <button
+                                  key={s}
+                                  onClick={() => saveTeamScore(t, hole, s)}
+                                  disabled={savingTeamScore === key}
+                                  className={`flex-1 h-9 rounded-lg text-xs font-bold transition ${
+                                    current === s ? (s < par ? 'bg-red-600 text-white' : s === par ? 'bg-gray-500 text-white' : 'bg-blue-800 text-white')
+                                    : 'bg-gray-800 text-gray-400 hover:bg-gray-700'
+                                  }`}
+                                >{s}</button>
+                              ))}
+                            </div>
                           </div>
                         )
                       })}
